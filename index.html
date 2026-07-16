@@ -291,7 +291,14 @@
 
     ws.onmessage = (event) => {
       const data = JSON.parse(event.data);
-      addMessage(data);
+      if (data.type === "history") {
+        // 服务器发来的是一批历史消息，依次渲染出来
+        data.messages.forEach((m) => {
+          addMessage({ type: "message", nickname: m.nickname, text: m.text });
+        });
+      } else {
+        addMessage(data);
+      }
     };
 
     ws.onclose = () => {
