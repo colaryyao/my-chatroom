@@ -1,27 +1,31 @@
 """
-app.py —— 基于 WebSocket 的聊天室服务器（带聊天记录持久化）
+app.py —— 基于 WebSocket 的聊天室服务器（带聊天记录持久化，数据库换成 Turso）
 
 和上一版的区别：
-- 加了 SQLite 数据库（chat.db），每条消息发出去的同时也存进数据库
-- 新用户加入时，会先收到最近的历史消息，不再是"从加入那一刻才开始看得到"
+- 聊天记录不再存本地的 chat.db，而是存到 Turso（云端的 SQLite 兼容数据库）
+- 需要两个环境变量：TURSO_DATABASE_URL 和 TURSO_AUTH_TOKEN
+- 因为数据库操作现在是走网络请求，用 asyncio.to_thread() 包了一层，
+  避免每次读写数据库时把整个服务器卡住（阻塞 aiohttp 的事件循环）
 
 运行方式（本地测试）：
+    export TURSO_DATABASE_URL="libsql://你的数据库地址.turso.io"
+    export TURSO_AUTH_TOKEN="你的token"
     python3 app.py
 然后浏览器打开 http://127.0.0.1:8080
 
-部署到 Render 时，Render 会自动设置 PORT 环境变量，代码里已经处理好了。
+部署到 Render 时：
+- Render 会自动设置 PORT 环境变量，代码里已经处理好了
+- 需要在 Render 后台手动加上 TURSO_DATABASE_URL 和 TURSO_AUTH_TOKEN 这两个环境变量
+  （Dashboard → 你的服务 → Environment → Add Environment Variable）
 
-⚠️ 重要提醒（Render 免费额度的限制）：
-Render 免费版的磁盘是"临时"的 —— 每次重新部署代码，或者服务被重建，
-chat.db 文件都会被清空重来。这版数据库能保证"服务运行期间"消息不丢
-（比如有人手机断网重连、刷新页面），但不能保证"永久"保存。
-如果想要真正永久保存，后面需要用 Render 的付费 Persistent Disk，
-或者换成外部的数据库服务，这个可以再往后聊。
+⚠️ 之前 Render 免费磁盘"重启就清空"的问题，换成 Turso 之后就不存在了 ——
+数据存在 Turso 云端，跟 Render 服务器本身的磁盘没关系，服务重启、重新部署都不会丢数据。
 """
 
 import os
 import json
-import sqlite3
+import asyncio
+import libsql
 from datetime import datetime, timezone
 from pathlib import Path
 from aiohttp import web, WSMsgType
@@ -29,16 +33,27 @@ from aiohttp import web, WSMsgType
 # 保存所有在线连接： {ws连接对象: 昵称}
 clients = {}
 
-# 数据库文件路径（和 app.py 放在同一个文件夹）
-DB_PATH = Path(__file__).parent / "chat.db"
+# Turso 数据库的连接信息，从环境变量读取（本地和 Render 上都要各设一份）
+TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL")
+TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN")
 
 # 新人加入时，往前找多少条历史消息给他看
 HISTORY_LIMIT = 50
 
 
+def get_connection():
+    """建一个新的 Turso 数据库连接。每次调用都新建，逻辑简单、不用管连接复用的问题。"""
+    if not TURSO_DATABASE_URL or not TURSO_AUTH_TOKEN:
+        raise RuntimeError(
+            "没有找到 TURSO_DATABASE_URL / TURSO_AUTH_TOKEN 环境变量，"
+            "请先设置好这两个环境变量再启动服务器"
+        )
+    return libsql.connect(database=TURSO_DATABASE_URL, auth_token=TURSO_AUTH_TOKEN)
+
+
 def init_db():
-    """程序启动时调用一次：如果表不存在就建一张"""
-    conn = sqlite3.connect(DB_PATH)
+    """程序启动时调用一次：如果表不存在就建一张（这是同步/阻塞的操作，只在启动时跑一次没关系）"""
+    conn = get_connection()
     conn.execute("""
         CREATE TABLE IF NOT EXISTS messages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -51,9 +66,9 @@ def init_db():
     conn.close()
 
 
-def save_message(nickname: str, text: str):
-    """把一条消息写进数据库"""
-    conn = sqlite3.connect(DB_PATH)
+def _save_message_sync(nickname: str, text: str):
+    """真正写数据库的部分，是会阻塞的网络请求，所以单独抽出来，外面用 to_thread 包一层再调用"""
+    conn = get_connection()
     conn.execute(
         "INSERT INTO messages (nickname, text, created_at) VALUES (?, ?, ?)",
         (nickname, text, datetime.now(timezone.utc).isoformat()),
@@ -62,9 +77,13 @@ def save_message(nickname: str, text: str):
     conn.close()
 
 
-def get_recent_messages(limit: int = HISTORY_LIMIT):
-    """取最近 limit 条消息，按时间从旧到新排好序返回"""
-    conn = sqlite3.connect(DB_PATH)
+async def save_message(nickname: str, text: str):
+    """把一条消息写进 Turso 数据库（异步包装，避免卡住整个服务器）"""
+    await asyncio.to_thread(_save_message_sync, nickname, text)
+
+
+def _get_recent_messages_sync(limit: int):
+    conn = get_connection()
     cursor = conn.execute(
         "SELECT nickname, text, created_at FROM messages ORDER BY id DESC LIMIT ?",
         (limit,),
@@ -76,6 +95,11 @@ def get_recent_messages(limit: int = HISTORY_LIMIT):
         {"nickname": row[0], "text": row[1], "created_at": row[2]}
         for row in rows
     ]
+
+
+async def get_recent_messages(limit: int = HISTORY_LIMIT):
+    """取最近 limit 条消息，按时间从旧到新排好序返回（异步包装）"""
+    return await asyncio.to_thread(_get_recent_messages_sync, limit)
 
 
 async def index(request):
@@ -126,7 +150,7 @@ async def websocket_handler(request):
                     ))
 
                     # 把最近的历史消息发给这个新用户，让他能看到之前聊了什么
-                    history = get_recent_messages()
+                    history = await get_recent_messages()
                     if history:
                         await ws.send_str(json.dumps(
                             {"type": "history", "messages": history},
@@ -137,7 +161,7 @@ async def websocket_handler(request):
                     text = data.get("text", "").strip()
                     if text:
                         print(f"[收到] {nickname}: {text}")
-                        save_message(nickname, text)
+                        await save_message(nickname, text)
                         await broadcast(
                             {"type": "message", "nickname": nickname, "text": text},
                             exclude_ws=ws,
