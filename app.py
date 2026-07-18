@@ -38,7 +38,9 @@ clients = {}
 pending_leaves = {}
 
 # 断开后等几秒，如果同名的人在这段时间内重新连上，就当作是刷新页面，不广播离开/加入
-REJOIN_GRACE_SECONDS = 3
+# 本地测试时几十毫秒就能重连，但部署到 Render 之后要经过真实网络，刷新一次
+# （重新下载网页 + 重新建立 WebSocket）可能要 3-6 秒，所以这个值要留够余量
+REJOIN_GRACE_SECONDS = 8
 
 # Turso 数据库的连接信息，从环境变量读取（本地和 Render 上都要各设一份）
 TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL")
