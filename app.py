@@ -33,14 +33,18 @@ from aiohttp import web, WSMsgType
 # 保存所有在线连接： {ws连接对象: 昵称}
 clients = {}
 
-# 保存"正在等待确认是不是真的离开"的人：{昵称: 定时任务}
-# 用来区分"刷新页面"（旧连接断开+新连接几乎同时建立）和"真的离开"
-pending_leaves = {}
+# 记录"已经公开宣布在线"的昵称集合——只有这个集合的状态发生变化，才广播加入/离开消息
+announced_nicknames = set()
 
-# 断开后等几秒，如果同名的人在这段时间内重新连上，就当作是刷新页面，不广播离开/加入
+# 保存每个昵称"待确认"的定时检查任务：{昵称: 定时任务}
+# 不管是加入还是断开，都会重新排一次队；只有这个人一段时间内不再有新动静，
+# 才真正去判断他现在到底在不在线，避免因为网络延迟导致"先连后断"或"先断后连"判断出错
+pending_presence_checks = {}
+
+# 断开或加入后等几秒，确认这段时间内状态是否稳定下来了再广播
 # 本地测试时几十毫秒就能重连，但部署到 Render 之后要经过真实网络，刷新一次
-# （重新下载网页 + 重新建立 WebSocket）可能要 3-6 秒，所以这个值要留够余量
-REJOIN_GRACE_SECONDS = 8
+# （重新下载网页 + 重新建立 WebSocket）可能要好几秒，所以这个值要留够余量
+PRESENCE_DEBOUNCE_SECONDS = 8
 
 # Turso 数据库的连接信息，从环境变量读取（本地和 Render 上都要各设一份）
 TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL")
@@ -137,6 +141,36 @@ async def broadcast_presence():
     await broadcast({"type": "presence", "count": len(clients)})
 
 
+def schedule_presence_check(nickname: str):
+    """
+    不管这次是"加入"还是"断开"，都调用这个函数：
+    先取消这个昵称之前排的队（如果有），再重新排一次队。
+    等 PRESENCE_DEBOUNCE_SECONDS 秒后，如果这期间这个昵称没有再触发新的
+    加入/断开事件，就去看一眼它现在到底在不在线，跟"上次公开宣布的状态"比一下，
+    状态变了才真的广播消息——这样不管加入和断开这两个信号谁先到，最终判断都是对的。
+    """
+    old_task = pending_presence_checks.pop(nickname, None)
+    if old_task:
+        old_task.cancel()
+
+    async def _check():
+        try:
+            await asyncio.sleep(PRESENCE_DEBOUNCE_SECONDS)
+        except asyncio.CancelledError:
+            return  # 等待期间又有新动静，被取消了，交给最新排的那个任务处理
+        pending_presence_checks.pop(nickname, None)
+        currently_present = nickname in clients.values()
+        if currently_present and nickname not in announced_nicknames:
+            announced_nicknames.add(nickname)
+            await broadcast({"type": "system", "text": f"{nickname} 加入了聊天室"})
+        elif not currently_present and nickname in announced_nicknames:
+            announced_nicknames.discard(nickname)
+            await broadcast({"type": "system", "text": f"{nickname} 离开了聊天室"})
+        # 状态没变化（比如只是刷新页面）就什么都不广播
+
+    pending_presence_checks[nickname] = asyncio.create_task(_check())
+
+
 async def websocket_handler(request):
     """处理 /ws 这个 WebSocket 连接，逻辑和之前裸 socket 版本的 handle_client 很像"""
     ws = web.WebSocketResponse(heartbeat=30)
@@ -153,19 +187,11 @@ async def websocket_handler(request):
                     nickname = data.get("nickname", "").strip() or f"游客{id(ws) % 10000}"
                     clients[ws] = nickname
 
-                    # 如果这个昵称正好有一个"待确认离开"的任务，说明只是刷新页面，
-                    # 不是真的进出，把待处理的离开取消掉，也不广播"加入了"
-                    pending_task = pending_leaves.pop(nickname, None)
-                    is_refresh = pending_task is not None
-                    if pending_task:
-                        pending_task.cancel()
-
                     print(f"[连接] {nickname} 加入聊天室，当前在线 {len(clients)} 人")
-                    if not is_refresh:
-                        await broadcast(
-                            {"type": "system", "text": f"{nickname} 加入了聊天室"},
-                            exclude_ws=ws,
-                        )
+                    # 不直接广播"加入了"，而是排进待确认队列，等状态稳定下来再判断
+                    # 要不要真的广播（详见 schedule_presence_check 的说明）
+                    schedule_presence_check(nickname)
+
                     # 单独告诉这个新用户当前在线人数
                     await ws.send_str(json.dumps(
                         {"type": "system", "text": f"欢迎 {nickname}！当前在线 {len(clients)} 人"},
@@ -198,20 +224,11 @@ async def websocket_handler(request):
     finally:
         clients.pop(ws, None)
         if nickname:
-            print(f"[断开] {nickname} 连接断开，等待 {REJOIN_GRACE_SECONDS} 秒确认是否真的离开")
+            print(f"[断开] {nickname} 连接断开，等待确认是否真的离开")
             # 先更新一次在线人数（这个可以立刻更新，用户看到人数变化没什么问题）
             await broadcast_presence()
-
-            async def delayed_leave_announcement():
-                try:
-                    await asyncio.sleep(REJOIN_GRACE_SECONDS)
-                except asyncio.CancelledError:
-                    return  # 在等待期间被取消了，说明同名的人刷新页面重新连上了，什么都不用做
-                pending_leaves.pop(nickname, None)
-                print(f"[离开] {nickname} 确认离开聊天室，当前在线 {len(clients)} 人")
-                await broadcast({"type": "system", "text": f"{nickname} 离开了聊天室"})
-
-            pending_leaves[nickname] = asyncio.create_task(delayed_leave_announcement())
+            # 排进待确认队列，等状态稳定下来再判断要不要广播"离开了"
+            schedule_presence_check(nickname)
 
     return ws
 
