@@ -112,6 +112,13 @@
     font-weight: 600;
   }
 
+  #online-count {
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--text-dim);
+    margin-left: 4px;
+  }
+
   #status-dot {
     display: inline-block;
     width: 8px;
@@ -242,7 +249,7 @@
   <!-- 聊天界面 -->
   <div id="chat-screen">
     <div id="chat-header">
-      <h2 id="room-title">聊天室</h2>
+      <h2 id="room-title">聊天室 <span id="online-count"></span></h2>
       <span><span id="status-dot"></span><span id="status-text">连接中...</span><button id="switch-nickname-btn" title="退出并切换昵称">切换昵称</button></span>
     </div>
     <div id="messages"></div>
@@ -263,6 +270,7 @@
   const sendBtn = document.getElementById("send-btn");
   const statusDot = document.getElementById("status-dot");
   const statusText = document.getElementById("status-text");
+  const onlineCountEl = document.getElementById("online-count");
 
   const switchNicknameBtn = document.getElementById("switch-nickname-btn");
   const STORAGE_KEY = "chatroom_nickname";
@@ -313,6 +321,9 @@
         data.messages.forEach((m) => {
           addMessage({ type: "message", nickname: m.nickname, text: m.text });
         });
+      } else if (data.type === "presence") {
+        // 服务器广播的最新在线人数，每次有人加入/离开都会收到一次
+        onlineCountEl.textContent = `(${data.count} 人在线)`;
       } else {
         addMessage(data);
       }
@@ -322,6 +333,7 @@
       statusDot.classList.add("offline");
       statusText.textContent = "连接已断开";
       sendBtn.disabled = true;
+      onlineCountEl.textContent = "";
     };
 
     ws.onerror = () => {

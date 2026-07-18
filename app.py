@@ -123,6 +123,11 @@ async def broadcast(message: dict, exclude_ws=None):
         clients.pop(ws, None)
 
 
+async def broadcast_presence():
+    """把最新的在线人数广播给所有人，每次有人加入/离开都要调用一次"""
+    await broadcast({"type": "presence", "count": len(clients)})
+
+
 async def websocket_handler(request):
     """处理 /ws 这个 WebSocket 连接，逻辑和之前裸 socket 版本的 handle_client 很像"""
     ws = web.WebSocketResponse(heartbeat=30)
@@ -148,6 +153,8 @@ async def websocket_handler(request):
                         {"type": "system", "text": f"欢迎 {nickname}！当前在线 {len(clients)} 人"},
                         ensure_ascii=False,
                     ))
+                    # 把最新的在线人数广播给所有人（包括刚进来的这个人自己）
+                    await broadcast_presence()
 
                     # 把最近的历史消息发给这个新用户，让他能看到之前聊了什么
                     history = await get_recent_messages()
@@ -175,6 +182,8 @@ async def websocket_handler(request):
         if nickname:
             print(f"[断开] {nickname} 离开了聊天室，当前在线 {len(clients)} 人")
             await broadcast({"type": "system", "text": f"{nickname} 离开了聊天室"})
+            # 把最新的在线人数广播给剩下还在的人
+            await broadcast_presence()
 
     return ws
 
