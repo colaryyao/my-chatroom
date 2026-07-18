@@ -125,7 +125,7 @@ async def broadcast(message: dict, exclude_ws=None):
 
 async def websocket_handler(request):
     """处理 /ws 这个 WebSocket 连接，逻辑和之前裸 socket 版本的 handle_client 很像"""
-    ws = web.WebSocketResponse()
+    ws = web.WebSocketResponse(heartbeat=30)
     await ws.prepare(request)
 
     nickname = None
