@@ -33,6 +33,13 @@ from aiohttp import web, WSMsgType
 # 保存所有在线连接： {ws连接对象: 昵称}
 clients = {}
 
+# 保存"正在等待确认是不是真的离开"的人：{昵称: 定时任务}
+# 用来区分"刷新页面"（旧连接断开+新连接几乎同时建立）和"真的离开"
+pending_leaves = {}
+
+# 断开后等几秒，如果同名的人在这段时间内重新连上，就当作是刷新页面，不广播离开/加入
+REJOIN_GRACE_SECONDS = 3
+
 # Turso 数据库的连接信息，从环境变量读取（本地和 Render 上都要各设一份）
 TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL")
 TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN")
@@ -143,11 +150,20 @@ async def websocket_handler(request):
                 if data.get("type") == "join":
                     nickname = data.get("nickname", "").strip() or f"游客{id(ws) % 10000}"
                     clients[ws] = nickname
+
+                    # 如果这个昵称正好有一个"待确认离开"的任务，说明只是刷新页面，
+                    # 不是真的进出，把待处理的离开取消掉，也不广播"加入了"
+                    pending_task = pending_leaves.pop(nickname, None)
+                    is_refresh = pending_task is not None
+                    if pending_task:
+                        pending_task.cancel()
+
                     print(f"[连接] {nickname} 加入聊天室，当前在线 {len(clients)} 人")
-                    await broadcast(
-                        {"type": "system", "text": f"{nickname} 加入了聊天室"},
-                        exclude_ws=ws,
-                    )
+                    if not is_refresh:
+                        await broadcast(
+                            {"type": "system", "text": f"{nickname} 加入了聊天室"},
+                            exclude_ws=ws,
+                        )
                     # 单独告诉这个新用户当前在线人数
                     await ws.send_str(json.dumps(
                         {"type": "system", "text": f"欢迎 {nickname}！当前在线 {len(clients)} 人"},
@@ -180,10 +196,20 @@ async def websocket_handler(request):
     finally:
         clients.pop(ws, None)
         if nickname:
-            print(f"[断开] {nickname} 离开了聊天室，当前在线 {len(clients)} 人")
-            await broadcast({"type": "system", "text": f"{nickname} 离开了聊天室"})
-            # 把最新的在线人数广播给剩下还在的人
+            print(f"[断开] {nickname} 连接断开，等待 {REJOIN_GRACE_SECONDS} 秒确认是否真的离开")
+            # 先更新一次在线人数（这个可以立刻更新，用户看到人数变化没什么问题）
             await broadcast_presence()
+
+            async def delayed_leave_announcement():
+                try:
+                    await asyncio.sleep(REJOIN_GRACE_SECONDS)
+                except asyncio.CancelledError:
+                    return  # 在等待期间被取消了，说明同名的人刷新页面重新连上了，什么都不用做
+                pending_leaves.pop(nickname, None)
+                print(f"[离开] {nickname} 确认离开聊天室，当前在线 {len(clients)} 人")
+                await broadcast({"type": "system", "text": f"{nickname} 离开了聊天室"})
+
+            pending_leaves[nickname] = asyncio.create_task(delayed_leave_announcement())
 
     return ws
 
