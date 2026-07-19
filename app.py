@@ -235,6 +235,20 @@ async def websocket_handler(request):
                             {"type": "message", "id": msg_id, "nickname": nickname, "text": text}
                         )
 
+                elif data.get("type") == "typing" and nickname:
+                    # 有人正在输入，转发给除自己以外的所有人；不落库，纯内存转发
+                    await broadcast(
+                        {"type": "typing", "nickname": nickname},
+                        exclude_ws=ws,
+                    )
+
+                elif data.get("type") == "stop_typing" and nickname:
+                    # 停止输入（发送了消息，或者清空了输入框）
+                    await broadcast(
+                        {"type": "stop_typing", "nickname": nickname},
+                        exclude_ws=ws,
+                    )
+
                 elif data.get("type") == "delete":
                     info = clients.get(ws)
                     if info and info.get("is_admin"):
@@ -252,6 +266,8 @@ async def websocket_handler(request):
         if nickname:
             print(f"[断开] {nickname} 离开了聊天室，当前在线 {len(clients)} 人")
             await broadcast({"type": "system", "text": f"{nickname} 离开了聊天室"})
+            # 断线的人如果之前正在输入，顺带告诉大家他不输入了
+            await broadcast({"type": "stop_typing", "nickname": nickname})
             # 把最新的在线人数广播给剩下还在的人
             await broadcast_presence()
 

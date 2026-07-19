@@ -225,6 +225,14 @@
     padding: 4px;
   }
 
+  #typing-indicator {
+    padding: 2px 20px;
+    min-height: 18px;
+    font-size: 12px;
+    color: var(--text-dim);
+    font-style: italic;
+  }
+
   #input-bar {
     display: flex;
     padding: 14px;
@@ -282,6 +290,7 @@
       <span><span id="status-dot"></span><span id="status-text">连接中...</span><button id="switch-nickname-btn" title="退出并切换昵称">切换昵称</button></span>
     </div>
     <div id="messages"></div>
+    <div id="typing-indicator"></div>
     <div id="input-bar">
       <input id="msg-input" type="text" placeholder="输入消息..." autocomplete="off">
       <button id="send-btn">➤</button>
@@ -300,6 +309,7 @@
   const statusDot = document.getElementById("status-dot");
   const statusText = document.getElementById("status-text");
   const onlineCountEl = document.getElementById("online-count");
+  const typingIndicatorEl = document.getElementById("typing-indicator");
 
   const switchNicknameBtn = document.getElementById("switch-nickname-btn");
   const STORAGE_KEY = "chatroom_nickname";
@@ -307,6 +317,50 @@
   let ws = null;
   let myNickname = "";
   let isAdmin = false; // 是否是管理员，由服务器加入成功后单独告诉这个连接自己
+
+  // ---- 打字提示相关状态 ----
+  const typingUsers = new Map(); // 昵称 -> 自动过期的定时器 id
+  let lastTypingSentAt = 0;
+  const TYPING_THROTTLE_MS = 1500; // 自己打字时，最多每 1.5 秒发一次 typing 通知
+  const TYPING_EXPIRE_MS = 3000;   // 对方超过 3 秒没有新的 typing 通知，就当他不打了
+
+  function updateTypingIndicator() {
+    const names = Array.from(typingUsers.keys());
+    if (names.length === 0) {
+      typingIndicatorEl.textContent = "";
+    } else if (names.length <= 3) {
+      typingIndicatorEl.textContent = `${names.join("、")} 正在输入…`;
+    } else {
+      typingIndicatorEl.textContent = `${names.length} 人正在输入…`;
+    }
+  }
+
+  function markTyping(nickname) {
+    if (typingUsers.has(nickname)) {
+      clearTimeout(typingUsers.get(nickname));
+    }
+    const timeoutId = setTimeout(() => {
+      typingUsers.delete(nickname);
+      updateTypingIndicator();
+    }, TYPING_EXPIRE_MS);
+    typingUsers.set(nickname, timeoutId);
+    updateTypingIndicator();
+  }
+
+  function clearTyping(nickname) {
+    if (typingUsers.has(nickname)) {
+      clearTimeout(typingUsers.get(nickname));
+      typingUsers.delete(nickname);
+      updateTypingIndicator();
+    }
+  }
+
+  function resetTypingState() {
+    typingUsers.forEach((timeoutId) => clearTimeout(timeoutId));
+    typingUsers.clear();
+    updateTypingIndicator();
+    lastTypingSentAt = 0;
+  }
 
   function addMessage({ id, type, nickname, text }) {
     const div = document.createElement("div");
@@ -382,7 +436,12 @@
       } else if (data.type === "self_info") {
         // 服务器只发给自己的消息，告诉这个连接是不是管理员
         isAdmin = !!data.is_admin;
+      } else if (data.type === "typing") {
+        if (data.nickname !== myNickname) markTyping(data.nickname);
+      } else if (data.type === "stop_typing") {
+        clearTyping(data.nickname);
       } else {
+        if (data.type === "message") clearTyping(data.nickname); // 消息已经发过来了，输入提示可以先撤了
         addMessage(data);
       }
     };
@@ -392,6 +451,7 @@
       statusText.textContent = "连接已断开";
       sendBtn.disabled = true;
       onlineCountEl.textContent = "";
+      resetTypingState();
     };
 
     ws.onerror = () => {
@@ -423,6 +483,7 @@
     }
     myNickname = "";
     isAdmin = false;
+    resetTypingState();
     messagesEl.innerHTML = "";
     chatScreen.style.display = "none";
     joinScreen.style.display = "block";
@@ -440,6 +501,9 @@
     const text = msgInput.value.trim();
     if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({ type: "message", text }));
+    // 消息已经发出去了，告诉大家自己不算"正在输入"了
+    ws.send(JSON.stringify({ type: "stop_typing" }));
+    lastTypingSentAt = 0;
     // 不再本地抢先渲染：服务器现在会把这条消息（带真实数据库 id）
     // 广播给包括自己在内的所有人，靠那条广播来显示，删除功能才对得上号
     msgInput.value = "";
@@ -448,6 +512,22 @@
   sendBtn.addEventListener("click", sendMessage);
   msgInput.addEventListener("keydown", (e) => {
     if (e.key === "Enter") sendMessage();
+  });
+
+  // 输入框内容变化时，节流发送 typing 通知（不是每敲一个字都发，最多 1.5 秒一次）
+  msgInput.addEventListener("input", () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    if (msgInput.value.trim() === "") {
+      // 输入框被清空了（比如手动删光），直接告诉大家不输入了
+      ws.send(JSON.stringify({ type: "stop_typing" }));
+      lastTypingSentAt = 0;
+      return;
+    }
+    const now = Date.now();
+    if (now - lastTypingSentAt > TYPING_THROTTLE_MS) {
+      lastTypingSentAt = now;
+      ws.send(JSON.stringify({ type: "typing" }));
+    }
   });
 </script>
 </body>
