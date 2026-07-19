@@ -306,6 +306,7 @@
 
   let ws = null;
   let myNickname = "";
+  let isAdmin = false; // 是否是管理员，由服务器加入成功后单独告诉这个连接自己
 
   function addMessage({ id, type, nickname, text }) {
     const div = document.createElement("div");
@@ -328,9 +329,8 @@
       textEl.textContent = text;
       div.appendChild(textEl);
 
-      // 删除按钮谁都能看到，但只有管理员点了服务器才会真的执行；
-      // 普通用户点了服务器会直接忽略，不会有任何效果
-      if (id !== undefined && id !== null) {
+      // 删除按钮只有管理员自己能看到；普通用户的界面上不会渲染这个按钮
+      if (isAdmin && id !== undefined && id !== null) {
         const delBtn = document.createElement("span");
         delBtn.className = "del-btn";
         delBtn.textContent = "✕";
@@ -379,6 +379,9 @@
       } else if (data.type === "deleted") {
         // 有消息（自己或别人的）被管理员删除了，从页面上移除
         removeMessage(data.id);
+      } else if (data.type === "self_info") {
+        // 服务器只发给自己的消息，告诉这个连接是不是管理员
+        isAdmin = !!data.is_admin;
       } else {
         addMessage(data);
       }
@@ -419,6 +422,7 @@
       ws = null;
     }
     myNickname = "";
+    isAdmin = false;
     messagesEl.innerHTML = "";
     chatScreen.style.display = "none";
     joinScreen.style.display = "block";

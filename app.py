@@ -207,6 +207,12 @@ async def websocket_handler(request):
                         {"type": "system", "text": f"欢迎 {nickname}！当前在线 {len(clients)} 人"},
                         ensure_ascii=False,
                     ))
+                    # 只发给这个连接自己：告诉前端要不要显示删除按钮，
+                    # 这条消息不会广播出去，别人不会知道谁是管理员
+                    await ws.send_str(json.dumps(
+                        {"type": "self_info", "is_admin": is_admin},
+                        ensure_ascii=False,
+                    ))
                     # 把最新的在线人数广播给所有人（包括刚进来的这个人自己）
                     await broadcast_presence()
 
