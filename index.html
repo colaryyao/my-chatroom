@@ -188,6 +188,35 @@
     display: block;
   }
 
+  .msg {
+    position: relative;
+  }
+
+  .del-btn {
+    position: absolute;
+    top: -6px;
+    right: -6px;
+    width: 16px;
+    height: 16px;
+    line-height: 16px;
+    text-align: center;
+    border-radius: 50%;
+    background: var(--danger);
+    color: #fff;
+    font-size: 10px;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.15s;
+  }
+
+  .msg:hover .del-btn {
+    opacity: 0.85;
+  }
+
+  .del-btn:hover {
+    opacity: 1 !important;
+  }
+
   .msg.system {
     align-self: center;
     background: none;
@@ -278,12 +307,15 @@
   let ws = null;
   let myNickname = "";
 
-  function addMessage({ type, nickname, text }) {
+  function addMessage({ id, type, nickname, text }) {
     const div = document.createElement("div");
     if (type === "system") {
       div.className = "msg system";
       div.textContent = text;
     } else {
+      if (id !== undefined && id !== null) {
+        div.dataset.msgId = id;
+      }
       const isMine = nickname === myNickname;
       div.className = "msg " + (isMine ? "mine" : "other");
       if (!isMine) {
@@ -295,9 +327,29 @@
       const textEl = document.createElement("span");
       textEl.textContent = text;
       div.appendChild(textEl);
+
+      // 删除按钮谁都能看到，但只有管理员点了服务器才会真的执行；
+      // 普通用户点了服务器会直接忽略，不会有任何效果
+      if (id !== undefined && id !== null) {
+        const delBtn = document.createElement("span");
+        delBtn.className = "del-btn";
+        delBtn.textContent = "✕";
+        delBtn.title = "删除消息";
+        delBtn.addEventListener("click", () => {
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "delete", id }));
+          }
+        });
+        div.appendChild(delBtn);
+      }
     }
     messagesEl.appendChild(div);
     messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function removeMessage(id) {
+    const el = messagesEl.querySelector(`[data-msg-id="${id}"]`);
+    if (el) el.remove();
   }
 
   function connect(nickname) {
@@ -319,11 +371,14 @@
       if (data.type === "history") {
         // 服务器发来的是一批历史消息，依次渲染出来
         data.messages.forEach((m) => {
-          addMessage({ type: "message", nickname: m.nickname, text: m.text });
+          addMessage({ id: m.id, type: "message", nickname: m.nickname, text: m.text });
         });
       } else if (data.type === "presence") {
         // 服务器广播的最新在线人数，每次有人加入/离开都会收到一次
         onlineCountEl.textContent = `(${data.count} 人在线)`;
+      } else if (data.type === "deleted") {
+        // 有消息（自己或别人的）被管理员删除了，从页面上移除
+        removeMessage(data.id);
       } else {
         addMessage(data);
       }
@@ -381,7 +436,8 @@
     const text = msgInput.value.trim();
     if (!text || !ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({ type: "message", text }));
-    addMessage({ type: "message", nickname: myNickname, text });
+    // 不再本地抢先渲染：服务器现在会把这条消息（带真实数据库 id）
+    // 广播给包括自己在内的所有人，靠那条广播来显示，删除功能才对得上号
     msgInput.value = "";
   }
 

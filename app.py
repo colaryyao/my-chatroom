@@ -24,21 +24,43 @@ app.py —— 基于 WebSocket 的聊天室服务器（带聊天记录持久化�
 
 import os
 import json
+import time
 import asyncio
 import libsql
 from datetime import datetime, timezone
 from pathlib import Path
 from aiohttp import web, WSMsgType
 
-# 保存所有在线连接： {ws连接对象: 昵称}
+# 保存所有在线连接： {ws连接对象: {"nickname": 昵称, "is_admin": 是否管理员}}
 clients = {}
 
 # Turso 数据库的连接信息，从环境变量读取（本地和 Render 上都要各设一份）
 TURSO_DATABASE_URL = os.environ.get("TURSO_DATABASE_URL")
 TURSO_AUTH_TOKEN = os.environ.get("TURSO_AUTH_TOKEN")
 
+# 管理员密钥：加入时昵称填成 "真实昵称|这个密钥" 就能拿到删除消息的权限
+# 本地测试和 Render 后台都要各设一份同名的环境变量，值自己定，不要写死在代码里
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN")
+
 # 新人加入时，往前找多少条历史消息给他看
 HISTORY_LIMIT = 50
+
+# ---- 简单的防暴力破解：同一个 IP 在时间窗口内密钥试错太多次，就先不再判断了 ----
+FAILED_ADMIN_ATTEMPTS = {}  # {ip: [失败时间戳, ...]}
+MAX_ADMIN_ATTEMPTS = 5
+ADMIN_ATTEMPT_WINDOW = 300  # 秒，5 分钟
+
+
+def is_ip_blocked(ip: str) -> bool:
+    """检查这个 IP 最近是不是密钥试错太多次了"""
+    now = time.time()
+    attempts = [t for t in FAILED_ADMIN_ATTEMPTS.get(ip, []) if now - t < ADMIN_ATTEMPT_WINDOW]
+    FAILED_ADMIN_ATTEMPTS[ip] = attempts
+    return len(attempts) >= MAX_ADMIN_ATTEMPTS
+
+
+def record_failed_attempt(ip: str):
+    FAILED_ADMIN_ATTEMPTS.setdefault(ip, []).append(time.time())
 
 
 def get_connection():
@@ -69,30 +91,32 @@ def init_db():
 def _save_message_sync(nickname: str, text: str):
     """真正写数据库的部分，是会阻塞的网络请求，所以单独抽出来，外面用 to_thread 包一层再调用"""
     conn = get_connection()
-    conn.execute(
+    cursor = conn.execute(
         "INSERT INTO messages (nickname, text, created_at) VALUES (?, ?, ?)",
         (nickname, text, datetime.now(timezone.utc).isoformat()),
     )
     conn.commit()
+    msg_id = cursor.lastrowid
     conn.close()
+    return msg_id
 
 
 async def save_message(nickname: str, text: str):
-    """把一条消息写进 Turso 数据库（异步包装，避免卡住整个服务器）"""
-    await asyncio.to_thread(_save_message_sync, nickname, text)
+    """把一条消息写进 Turso 数据库（异步包装，避免卡住整个服务器），返回这条消息的 id"""
+    return await asyncio.to_thread(_save_message_sync, nickname, text)
 
 
 def _get_recent_messages_sync(limit: int):
     conn = get_connection()
     cursor = conn.execute(
-        "SELECT nickname, text, created_at FROM messages ORDER BY id DESC LIMIT ?",
+        "SELECT id, nickname, text, created_at FROM messages ORDER BY id DESC LIMIT ?",
         (limit,),
     )
     rows = cursor.fetchall()
     conn.close()
     rows.reverse()  # 数据库里是"最新的在前面"，翻转成"最旧的在前面"方便显示
     return [
-        {"nickname": row[0], "text": row[1], "created_at": row[2]}
+        {"id": row[0], "nickname": row[1], "text": row[2], "created_at": row[3]}
         for row in rows
     ]
 
@@ -100,6 +124,18 @@ def _get_recent_messages_sync(limit: int):
 async def get_recent_messages(limit: int = HISTORY_LIMIT):
     """取最近 limit 条消息，按时间从旧到新排好序返回（异步包装）"""
     return await asyncio.to_thread(_get_recent_messages_sync, limit)
+
+
+def _delete_message_sync(msg_id: int):
+    conn = get_connection()
+    conn.execute("DELETE FROM messages WHERE id = ?", (msg_id,))
+    conn.commit()
+    conn.close()
+
+
+async def delete_message(msg_id: int):
+    """硬删除一条消息（异步包装）"""
+    await asyncio.to_thread(_delete_message_sync, msg_id)
 
 
 async def index(request):
@@ -112,7 +148,7 @@ async def broadcast(message: dict, exclude_ws=None):
     """把消息（字典格式，会转成 JSON）发给所有在线的人"""
     text = json.dumps(message, ensure_ascii=False)
     dead = []
-    for ws, name in clients.items():
+    for ws in clients:
         if ws is exclude_ws:
             continue
         try:
@@ -134,6 +170,7 @@ async def websocket_handler(request):
     await ws.prepare(request)
 
     nickname = None
+    client_ip = request.remote
     try:
         # 约定：客户端连上后，第一条消息发送昵称信息
         async for msg in ws:
@@ -141,9 +178,26 @@ async def websocket_handler(request):
                 data = json.loads(msg.data)
 
                 if data.get("type") == "join":
-                    nickname = data.get("nickname", "").strip() or f"游客{id(ws) % 10000}"
-                    clients[ws] = nickname
-                    print(f"[连接] {nickname} 加入聊天室，当前在线 {len(clients)} 人")
+                    raw_nickname = data.get("nickname", "").strip() or f"游客{id(ws) % 10000}"
+
+                    # 昵称里如果带 "|"，"|" 后面那部分当作管理员密钥来判断，
+                    # 不管对不对，显示给别人看的昵称都只取 "|" 前面那部分
+                    is_admin = False
+                    if "|" in raw_nickname:
+                        display_name, _, token_attempt = raw_nickname.partition("|")
+                        nickname = display_name.strip() or f"游客{id(ws) % 10000}"
+                        if is_ip_blocked(client_ip):
+                            print(f"[管理员] {client_ip} 密钥尝试次数过多，暂时忽略")
+                        elif ADMIN_TOKEN and token_attempt == ADMIN_TOKEN:
+                            is_admin = True
+                        else:
+                            record_failed_attempt(client_ip)
+                    else:
+                        nickname = raw_nickname
+
+                    clients[ws] = {"nickname": nickname, "is_admin": is_admin}
+                    print(f"[连接] {nickname} 加入聊天室，当前在线 {len(clients)} 人"
+                          + ("（管理员）" if is_admin else ""))
                     await broadcast(
                         {"type": "system", "text": f"{nickname} 加入了聊天室"},
                         exclude_ws=ws,
@@ -168,11 +222,21 @@ async def websocket_handler(request):
                     text = data.get("text", "").strip()
                     if text:
                         print(f"[收到] {nickname}: {text}")
-                        await save_message(nickname, text)
+                        msg_id = await save_message(nickname, text)
+                        # 这里不排除发送者自己：这样每个人（包括自己）收到的都是
+                        # 服务器返回的、带真实 id 的版本，删除功能才能对上号
                         await broadcast(
-                            {"type": "message", "nickname": nickname, "text": text},
-                            exclude_ws=ws,
+                            {"type": "message", "id": msg_id, "nickname": nickname, "text": text}
                         )
+
+                elif data.get("type") == "delete":
+                    info = clients.get(ws)
+                    if info and info.get("is_admin"):
+                        msg_id = data.get("id")
+                        if msg_id is not None:
+                            print(f"[管理员删除] {nickname} 删除了消息 id={msg_id}")
+                            await delete_message(msg_id)
+                            await broadcast({"type": "deleted", "id": msg_id})
 
             elif msg.type == WSMsgType.ERROR:
                 print(f"WebSocket 出错: {ws.exception()}")
